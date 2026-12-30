@@ -9,7 +9,7 @@ from faster_whisper import WhisperModel
 from faster_whisper.audio import decode_audio
 from faster_whisper.utils import download_model
 
-from huggingface_hub import snapshot_download
+from huggingface_hub import HfApi, snapshot_download
 from huggingface_hub.utils import enable_progress_bars
 
 from contextlib import nullcontext
@@ -21,13 +21,16 @@ from rich.progress import Progress, TextColumn, BarColumn, TaskProgressColumn, T
 from rich.text import Text
 
 import argparse
+import importlib.metadata
 import importlib.util
+import json
 import math
 import os
 import pathlib
 import re
 import sys
 import time
+import urllib.request
 import warnings
 
 warnings.filterwarnings("ignore") # Masquage des warnings dans la console
@@ -52,6 +55,9 @@ FICHIERS_MODELE = ["config.json", "preprocessor_config.json", "model.bin", "toke
 # Modèle de diarisation (identification de qui parle)
 MODELE_DIARISATION = "pyannote/speaker-diarization-community-1"
 NB_PERSONNES_DEFAUT = 2  # Par défaut on prend le cas standard d'un entretien en face à face
+
+PYPI_URL_FASTER_WHISPER = "https://pypi.org/pypi/faster-whisper/json"
+TIMEOUT_VERIF_MAJ = 5  # délai maximal (en secondes) pour vérifier les mises à jour
 
 NB_LIGNES_APERCU = 5  # nombre de dernières lignes affichées sous la barre (3 à 5 conseillé)
 # Styles de l'aperçu (nuances de gris, pensées pour un terminal à fond sombre)
@@ -234,51 +240,49 @@ def quitter(message):
     erreur(message)
     sys.exit(1)
 
-
-
-
-#===== Script =====#
-
-# Parsing des argument rentrés en ligne de commande et vérification qu'ils soient corrects
-p = creation_parser_arg().parse_args()
-
-# Vérification de la saisie d'un nombre de personnes cohérent
-if p.nombre_personnes < 1:
-    quitter(f"Le nombre de personnes (-n) doit être au moins égal à 1.")
-
-# Vérification de l'existence du fichier audio à transcrire
-if os.path.exists(p.audio_entretien):
-    audio_entretien = p.audio_entretien
-    etape(f"Fichier audio à retranscrire : {val(audio_entretien)}")
-else:
-    quitter(f"Fichier introuvable : {val(p.audio_entretien)}")
-
-# Vérification de l'argument de la langue
-if p.langue:
-    p.langue = p.langue.strip().lower()
+def _comparer_versions(installee, distante):
+    """Retourne True si la version distante est strictement plus récente que l'installée."""
     try:
-        from faster_whisper.tokenizer import _LANGUAGE_CODES
-        if p.langue not in _LANGUAGE_CODES:
-            sys.exit(f" (x) Langue invalide : '{p.langue}'. Utiliser un code à deux lettres (fr, en, es, de...).")
+        from packaging.version import Version
+        v_inst = Version(installee)
+        v_dist = Version(distante)
+        if v_dist.is_prerelease and not v_inst.is_prerelease:
+            return False
+        return v_dist > v_inst
     except ImportError:
-        pass  # si la liste interne est indisponible, le try/except autour de transcribe() prend le relais
+        def _cle(v):
+            return tuple(int(p) for p in re.findall(r"\d+", v))
+        return _cle(distante) > _cle(installee)
 
-# La diarisation nécessite pyannote.audio : sans lui, la transcription est produite sans identifier les personnes
-try:
-    diarisation_possible = importlib.util.find_spec("pyannote.audio") is not None
-except ModuleNotFoundError:
-    diarisation_possible = False
-if not diarisation_possible:
-    avertissement("pyannote.audio n'est pas installé : la transcription sera produite sans identification des personnes.")
-    detail("Pour l'installer : pip install pyannote.audio")
+# Vérifie sur PyPI si une nouvelle version de faster-whisper est disponible
+def verifier_maj_faster_whisper(timeout=TIMEOUT_VERIF_MAJ):
+    try:
+        version_installee = importlib.metadata.version("faster-whisper")
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
-# Modèle de transcription choisi en paramètre (large-v3-turbo par défaut)
-modele_whisper = p.modele
+    try:
+        requete = urllib.request.Request(
+            PYPI_URL_FASTER_WHISPER,
+            headers={"Accept": "application/json", "User-Agent": "faster-whisper-transcription-script"},
+        )
+        with urllib.request.urlopen(requete, timeout=timeout) as reponse:
+            donnees = json.loads(reponse.read().decode("utf-8"))
+        version_distante = donnees["info"]["version"]
+    except Exception:
+        return None
 
-enable_progress_bars()  # garantit l'affichage de la barre de téléchargement
-depot = DEPOTS_HF[modele_whisper]
+    if version_distante and _comparer_versions(version_installee, version_distante):
+        avertissement(
+            f"Une nouvelle version de faster-whisper est disponible : {val(version_distante)} (installée : {val(version_installee)})"
+        )
+        detail("Pour mettre à jour : pip install -U faster-whisper")
+        return version_distante
+    return None
 
-try:
+# Récupère le modèle en cache, vérifie s'il existe une mise à jour sur Hugging Face et le télécharge si besoin
+def preparer_modele(modele_whisper, timeout=TIMEOUT_VERIF_MAJ):
+    depot = DEPOTS_HF[modele_whisper]
     try:
         # Modèle déjà présent sur la machine ? (aucun accès au réseau)
         chemin_modele = snapshot_download(depot, allow_patterns=FICHIERS_MODELE, local_files_only=True)
@@ -288,131 +292,210 @@ try:
         etape(f"Premier lancement avec le modèle {val(modele_whisper)} : téléchargement en cours")
         detail("(1,5 à 3 Go selon le modèle, cela peut durer plusieurs minutes avec une connexion lente)")
         chemin_modele = snapshot_download(depot, allow_patterns=FICHIERS_MODELE)
+        if not os.path.exists(os.path.join(chemin_modele, "model.bin")):
+            raise FileNotFoundError("téléchargement incomplet")
+        return chemin_modele
 
-    etape(f"Chargement du modèle {val(modele_whisper)}")
-    model = WhisperModel(chemin_modele, device="cpu", compute_type="int8")
-
-except Exception as e:
-    erreur(f"Impossible de télécharger ou de charger le modèle {val(modele_whisper)} : {escape(str(e))}")
-    detail("Vérifier la connexion internet et l'espace disque disponible, puis relancer le script.")
-    sys.exit(1)
-
-# Ajout du vocabulaire fourni à la variable hotwords pour la retranscription
-termes = lire_vocabulaire(p.vocabulaire)
-hotwords = ", ".join(termes) if termes else None
-if termes:
-    succes(f"Vocabulaire fourni : {val(len(termes))} terme·s")
-
-# Transcription, avec vérification de l'erreur du paramètre de choix de langue
-heure_de_demarrage = time.localtime()
-etape(f"{heure()} Démarrage de la retranscription...")
- 
-try:
-    transcription, info = model.transcribe(audio_entretien, beam_size=5, language=p.langue, vad_filter=True, hotwords=hotwords)
-except ValueError:
-    if p.langue is None:
-        raise  # erreur sans rapport avec la langue : on ne la masque pas
-    avertissement(f"Langue invalide : {val(p.langue)}. Passage en détection automatique.")
-    p.langue = None
-    transcription, info = model.transcribe(audio_entretien, beam_size=5, language=None, vad_filter=True, hotwords=hotwords)
-
-if p.langue is not None:
-    succes(f"Langue imposée : {val(p.langue)}")
-else:
-    succes(f"Langue détectée : {val(info.language)} (probabilité {info.language_probability:.0%})")
-
-duree_audio = info.duration  # durée totale de l'audio, en secondes
-derniers = []   # dernières lignes transcrites, pour l'aperçu
-segments = []   # tous les segments : {"debut", "fin", "texte", "locuteur"}
-
-# Barre de progression (rich), avec aperçu en direct des dernières lignes transcrites
-progression = Progress(
-    TextColumn("[bold]{task.description}"),
-    BarColumn(bar_width=None),
-    TaskProgressColumn(),
-    TextColumn("•"),
-    TimeElapsedColumn(),
-    TextColumn("•"),
-    TimeRemainingColumn(),
-)
-tache = progression.add_task("Retranscription", total=duree_audio)
-
-def affichage():
-    """Ce que rich affiche à chaque rafraîchissement : la barre, puis l'aperçu s'il y en a un."""
-    if not derniers:
-        return progression
-    apercu = Text(no_wrap=True, overflow="ellipsis")
-    n = len(derniers)
-    for i, ligne in enumerate(derniers):
-        if i == n - 1:
-            style = STYLE_APERCU_APPARITION
-        elif i == 0 and n == NB_LIGNES_APERCU:
-            style = STYLE_APERCU_DISPARITION
-        else:
-            style = STYLE_APERCU
-        apercu.append(ligne + ("\n" if i < n - 1 else ""), style=style)
-    return Group(progression, apercu)
-
-with Live(get_renderable=affichage, refresh_per_second=8, console=console):
-    for segment in transcription:
-        start_time = convertir(segment.start)
-        segments.append({"debut": segment.start, "fin": segment.end,
-                         "texte": segment.text.strip(), "locuteur": None})
-
-        # Avancement de la barre jusqu'à la fin du segment qui vient d'être traité
-        progression.update(tache, completed=min(segment.end, duree_audio))
-
-        # Aperçu des dernières lignes, la plus récente en bas
-        derniers.append(f"[{start_time}] {segment.text.strip()}")
-        del derniers[:-NB_LIGNES_APERCU]
-
-    # Complète la barre à 100 % et efface l'aperçu : seule la barre reste affichée
-    progression.update(tache, completed=duree_audio)
-    derniers.clear()
-
-# Diarisation : identification de qui parle
-diarisation_ok = False
-if diarisation_possible:
-    etape(f"{heure()} Identification des personnes qui parlent ({val(p.nombre_personnes)} attendues), cette étape peut être longue sur CPU...")
+    # Le modèle est déjà en cache : on vérifie si une révision plus récente existe sur Hugging Face
+    rev_locale = pathlib.Path(chemin_modele).name
     try:
-        tours = diariser(audio_entretien, p.nombre_personnes)
-        attribuer_locuteurs(segments, tours)
-        diarisation_ok = True
+        info_modele = HfApi().model_info(depot, timeout=timeout)
+        rev_distante = getattr(info_modele, "sha", None)
+    except Exception:
+        rev_distante = None
+
+    if rev_distante and rev_distante != rev_locale:
+        etape(f"Mise à jour disponible pour le modèle {val(modele_whisper)} : téléchargement en cours")
+        try:
+            chemin_maj = snapshot_download(depot, allow_patterns=FICHIERS_MODELE)
+            if not os.path.exists(os.path.join(chemin_maj, "model.bin")):
+                raise FileNotFoundError("téléchargement incomplet")
+            succes(f"Modèle {val(modele_whisper)} mis à jour.")
+            return chemin_maj
+        except Exception as e:
+            avertissement(
+                f"Impossible de mettre à jour le modèle {val(modele_whisper)} ({escape(str(e))}) : utilisation de la version en cache."
+            )
+
+    return chemin_modele
+
+
+
+
+#===== Script =====#
+
+def main():
+    # Parsing des argument rentrés en ligne de commande et vérification qu'ils soient corrects
+    p = creation_parser_arg().parse_args()
+
+    # Vérification de la saisie d'un nombre de personnes cohérent
+    if p.nombre_personnes < 1:
+        quitter(f"Le nombre de personnes (-n) doit être au moins égal à 1.")
+
+    # Vérification de l'existence du fichier audio à transcrire
+    if os.path.exists(p.audio_entretien):
+        audio_entretien = p.audio_entretien
+        etape(f"Fichier audio à retranscrire : {val(audio_entretien)}")
+    else:
+        quitter(f"Fichier introuvable : {val(p.audio_entretien)}")
+
+    # Vérification de l'argument de la langue
+    if p.langue:
+        p.langue = p.langue.strip().lower()
+        try:
+            from faster_whisper.tokenizer import _LANGUAGE_CODES
+            if p.langue not in _LANGUAGE_CODES:
+                sys.exit(f" (x) Langue invalide : '{p.langue}'. Utiliser un code à deux lettres (fr, en, es, de...).")
+        except ImportError:
+            pass  # si la liste interne est indisponible, le try/except autour de transcribe() prend le relais
+
+    # La diarisation nécessite pyannote.audio : sans lui, la transcription est produite sans identifier les personnes
+    try:
+        diarisation_possible = importlib.util.find_spec("pyannote.audio") is not None
+    except ModuleNotFoundError:
+        diarisation_possible = False
+    if not diarisation_possible:
+        avertissement("pyannote.audio n'est pas installé : la transcription sera produite sans identification des personnes.")
+        detail("Pour l'installer : pip install pyannote.audio")
+
+    # Vérification d'une éventuelle mise à jour de faster-whisper sur PyPI
+    verifier_maj_faster_whisper()
+
+    # Modèle de transcription choisi en paramètre (large-v3-turbo par défaut)
+    modele_whisper = p.modele
+
+    enable_progress_bars()  # garantit l'affichage de la barre de téléchargement
+
+    try:
+        chemin_modele = preparer_modele(modele_whisper)
+        etape(f"Chargement du modèle {val(modele_whisper)}")
+        model = WhisperModel(chemin_modele, device="cpu", compute_type="int8")
+
     except Exception as e:
-        erreur(f"La diarisation a échoué : {escape(str(e))}")
-        detail("La transcription est enregistrée sans identification des personnes.")
+        erreur(f"Impossible de télécharger ou de charger le modèle {val(modele_whisper)} : {escape(str(e))}")
+        detail("Vérifier la connexion internet et l'espace disque disponible, puis relancer le script.")
+        sys.exit(1)
 
-# Les segments vides (silences transcrits comme du vide) ne sont pas écrits
-segments = [seg for seg in segments if seg["texte"]]
+    # Ajout du vocabulaire fourni à la variable hotwords pour la retranscription
+    termes = lire_vocabulaire(p.vocabulaire)
+    hotwords = ", ".join(termes) if termes else None
+    if termes:
+        succes(f"Vocabulaire fourni : {val(len(termes))} terme·s")
 
-# Récupération du nom du fichier débarrassé de son extension à l'aide de pathlib et création des fichiers de sortie au même nom
-fileNameStem = pathlib.Path(audio_entretien).stem
-entretien_transcrit = f"{fileNameStem}.txt"
-entretien_srt = f"{fileNameStem}.srt"
+    # Transcription, avec vérification de l'erreur du paramètre de choix de langue
+    heure_de_demarrage = time.localtime()
+    etape(f"{heure()} Démarrage de la retranscription...")
+     
+    try:
+        transcription, info = model.transcribe(audio_entretien, beam_size=5, language=p.langue, vad_filter=True, hotwords=hotwords)
+    except ValueError:
+        if p.langue is None:
+            raise  # erreur sans rapport avec la langue : on ne la masque pas
+        avertissement(f"Langue invalide : {val(p.langue)}. Passage en détection automatique.")
+        p.langue = None
+        transcription, info = model.transcribe(audio_entretien, beam_size=5, language=None, vad_filter=True, hotwords=hotwords)
 
-# Enregistrement de la transcription
-ecrire_txt(segments, entretien_transcrit, diarisation_ok)
-ecrire_srt(segments, entretien_srt, diarisation_ok)
+    if p.langue is not None:
+        succes(f"Langue imposée : {val(p.langue)}")
+    else:
+        succes(f"Langue détectée : {val(info.language)} (probabilité {info.language_probability:.0%})")
 
-heure_de_fin = time.localtime()
-succes(f"{heure()} Transcription terminée.")
+    duree_audio = info.duration  # durée totale de l'audio, en secondes
+    derniers = []   # dernières lignes transcrites, pour l'aperçu
+    segments = []   # tous les segments : {"debut", "fin", "texte", "locuteur"}
 
-succes(f"Fichiers enregistrés : {val(entretien_transcrit)} et {val(entretien_srt)}")
+    # Barre de progression (rich), avec aperçu en direct des dernières lignes transcrites
+    progression = Progress(
+        TextColumn("[bold]{task.description}"),
+        BarColumn(bar_width=None),
+        TaskProgressColumn(),
+        TextColumn("•"),
+        TimeElapsedColumn(),
+        TextColumn("•"),
+        TimeRemainingColumn(),
+    )
+    tache = progression.add_task("Retranscription", total=duree_audio)
 
-if termes:
-    afficher_bilan_vocabulaire(compter_vocabulaire(termes, segments))
+    def affichage():
+        """Ce que rich affiche à chaque rafraîchissement : la barre, puis l'aperçu s'il y en a un."""
+        if not derniers:
+            return progression
+        apercu = Text(no_wrap=True, overflow="ellipsis")
+        n = len(derniers)
+        for i, ligne in enumerate(derniers):
+            if i == n - 1:
+                style = STYLE_APERCU_APPARITION
+            elif i == 0 and n == NB_LIGNES_APERCU:
+                style = STYLE_APERCU_DISPARITION
+            else:
+                style = STYLE_APERCU
+            apercu.append(ligne + ("\n" if i < n - 1 else ""), style=style)
+        return Group(progression, apercu)
 
-# Calcul et affichage conditionnel de la durée de retranscription
-temps_retranscription = float(time.mktime(heure_de_fin) - time.mktime(heure_de_demarrage))
-temps_retranscription_min = math.trunc(temps_retranscription/60)
+    with Live(get_renderable=affichage, refresh_per_second=8, console=console):
+        for segment in transcription:
+            start_time = convertir(segment.start)
+            segments.append({"debut": segment.start, "fin": segment.end,
+                             "texte": segment.text.strip(), "locuteur": None})
 
-if temps_retranscription_min > 59:
-    duree_a_afficher = str(math.trunc(temps_retranscription/3600)) + "h" + str(round(temps_retranscription/60%60))
-elif temps_retranscription_min >= 10:
-    duree_a_afficher = str(temps_retranscription_min) + " min"
-elif temps_retranscription_min >= 1:
-    duree_a_afficher = str(temps_retranscription_min) + " min " + str(round(temps_retranscription%60))
-else:
-    duree_a_afficher = str(round(temps_retranscription)) + " sec"
+            # Avancement de la barre jusqu'à la fin du segment qui vient d'être traité
+            progression.update(tache, completed=min(segment.end, duree_audio))
 
-console.print(f"[dim]Temps de retranscription avec le modèle {escape(modele_whisper)} :[/] {val(duree_a_afficher)}")
+            # Aperçu des dernières lignes, la plus récente en bas
+            derniers.append(f"[{start_time}] {segment.text.strip()}")
+            del derniers[:-NB_LIGNES_APERCU]
+
+        # Complète la barre à 100 % et efface l'aperçu : seule la barre reste affichée
+        progression.update(tache, completed=duree_audio)
+        derniers.clear()
+
+    # Diarisation : identification de qui parle
+    diarisation_ok = False
+    if diarisation_possible:
+        etape(f"{heure()} Identification des personnes qui parlent ({val(p.nombre_personnes)} attendues), cette étape peut être longue sur CPU...")
+        try:
+            tours = diariser(audio_entretien, p.nombre_personnes)
+            attribuer_locuteurs(segments, tours)
+            diarisation_ok = True
+        except Exception as e:
+            erreur(f"La diarisation a échoué : {escape(str(e))}")
+            detail("La transcription est enregistrée sans identification des personnes.")
+
+    # Les segments vides (silences transcrits comme du vide) ne sont pas écrits
+    segments = [seg for seg in segments if seg["texte"]]
+
+    # Récupération du nom du fichier débarrassé de son extension à l'aide de pathlib et création des fichiers de sortie au même nom
+    fileNameStem = pathlib.Path(audio_entretien).stem
+    entretien_transcrit = f"{fileNameStem}.txt"
+    entretien_srt = f"{fileNameStem}.srt"
+
+    # Enregistrement de la transcription
+    ecrire_txt(segments, entretien_transcrit, diarisation_ok)
+    ecrire_srt(segments, entretien_srt, diarisation_ok)
+
+    heure_de_fin = time.localtime()
+    succes(f"{heure()} Transcription terminée.")
+
+    succes(f"Fichiers enregistrés : {val(entretien_transcrit)} et {val(entretien_srt)}")
+
+    if termes:
+        afficher_bilan_vocabulaire(compter_vocabulaire(termes, segments))
+
+    # Calcul et affichage conditionnel de la durée de retranscription
+    temps_retranscription = float(time.mktime(heure_de_fin) - time.mktime(heure_de_demarrage))
+    temps_retranscription_min = math.trunc(temps_retranscription/60)
+
+    if temps_retranscription_min > 59:
+        duree_a_afficher = str(math.trunc(temps_retranscription/3600)) + "h" + str(round(temps_retranscription/60%60))
+    elif temps_retranscription_min >= 10:
+        duree_a_afficher = str(temps_retranscription_min) + " min"
+    elif temps_retranscription_min >= 1:
+        duree_a_afficher = str(temps_retranscription_min) + " min " + str(round(temps_retranscription%60))
+    else:
+        duree_a_afficher = str(round(temps_retranscription)) + " sec"
+
+    console.print(f"[dim]Temps de retranscription avec le modèle {escape(modele_whisper)} :[/] {val(duree_a_afficher)}")
+
+
+if __name__ == "__main__":
+    main()
